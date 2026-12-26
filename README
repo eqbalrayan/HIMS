@@ -1,0 +1,323 @@
+Aapka design bilkul sahi direction mein hai — Local-First + Worker Service sync hospital ke liye industry-standard approach hai. Lekin architecture ka "happy path" clear hai, aur asli reliability sync ke **edge cases** mein chhupi hoti hai. Kuch cheezein jo aapke current description mein missing hain aur jo production mein sabse zyada dard deti hain:
+
+**1. Sync ka direction aur granularity define karo**
+Har table ka sync strategy alag hoga — ek hi generic "sync everything" engine kaafi nahi:
+- **Master data** (doctors, departments, tariff, drugs): mostly cloud → local (one-way pull), versioned.
+- **Transactional data** (OPD visit, billing, IPD notes): local → cloud (one-way push) + rare cloud-origin updates.
+- **Bidirectional** (appointments, patient registration): yahan conflict resolution chahiye.
+
+**2. Change tracking + tombstones**
+- Har row par `UpdatedAtUtc`, `RowVersion`/`ETag`, `OriginNodeId`, `IsDeleted` (soft delete). Hard delete kabhi mat karo — warna delete cloud tak propagate nahi hoga.
+- Sync state track karne ke liye per-entity `SyncQueue` / **Outbox table** (jo bhi local write hua, uski queue entry usi DB transaction mein likho — isse "write hua par sync queue mein nahi gaya" wala gap khatam ho jata hai).
+
+**3. Idempotency — sabse important**
+Har record ka ID **client-side** generate karo (UUIDv7 / GUID) — auto-increment identity column sync mein duplicate aur collision paida karta hai. Har push request par `Idempotency-Key` bhejo, taaki retry par duplicate row na bane. Network timeout ke baad "gaya ya nahi gaya" ka confusion yahi solve karta hai.
+
+**4. Conflict resolution rule pehle se likho**
+- Billing/OPD: local wins (hospital ke andar hua, wahi sach hai).
+- Patient demographics: last-write-wins with `UpdatedAtUtc`, par clock skew ke liye server time use karo (cloud ka timestamp authoritative).
+- Conflict aane par silently overwrite na karo — ek `SyncConflict` table mein daalo, dashboard par dikhao, human resolve kare.
+
+**5. Offline auth**
+Local server par credentials ka cached/local copy hona chahiye (bcrypt/Argon2 hash + role), warna internet jaate hi staff login hi nahi kar payega. Cloud token expiry ke liye local session alag rakho.
+
+**6. Batching, ordering aur backoff**
+- Push batches mein (e.g. 200 rows), aur parent→child order maintain karo (Patient → Visit → Bill → BillItems). Foreign key violations isi se aate hain.
+- Exponential backoff + jitter; 30–60 sec fixed polling theek hai par internet down hone par thundering herd avoid karo.
+- Health endpoint (`/health`) se connectivity check karo, sirf ping se nahi.
+
+**7. Schema versioning**
+Local aur cloud schema kabhi sync nahi honge agar migration strategy nahi hai. Har sync payload mein `SchemaVersion` bhejo; cloud purane version ko accept/upgrade kare, aur local worker naya schema dekh kar migration run kare.
+
+**8. Observability + recovery**
+- Sync log table (per batch: start, end, rows pushed/pulled, error).
+- "Pending sync count" UI par dikhao — receptionist ko pata rahe kitna data cloud tak nahi gaya.
+- Nightly backup local + cloud, aur ek **manual full resync** ka rasta (node re-register) zaroor rakho.
+
+**9. Security**
+Local API bhi authenticated ho (LAN mein bhi koi bhi machine nahi ghus sakti), HTTPS/TLS with pinned cert ya VPN/tunnel for local→cloud, aur cloud API key per hospital/node — multi-tenant ho to `HospitalId` har row par aur query filter mandatory.
+
+**10. Web App vs Local-first ka ek trap**
+Cloud par jo data hai wo "eventually consistent" hai — Web dashboard par live bed occupancy ya aaj ka billing turant nahi dikhega. Agar management dashboard ko real-time chahiye, to local server se bhi ek read-only channel (ya cloud ko near-real-time push, 5–10 sec) chahiye. Ye expectation pehle set kar lo.
+
+Agar aap chahein to main iska ek concrete **sync protocol specification** (endpoints, payload JSON, outbox schema, aur conflict table) likh sakta hoon, ya `SyncWorker` ka pseudocode/structure bana sakta hoon — bataiye kaunsa hissa aage badhana hai.
+
+Chalo, step-by-step chalte hain. Production DB design ka pehla step hamesha **foundation layer** hota hai—tenancy, ID strategy, sync columns, aur sync infrastructure tables. Ye 100% sahi jagah se shuru ho raha hai kyunki baaki har business table inhi columns/triggers par depend karta hai. Agar ye galat hua, to baad mein har table ko dobara touch karna padta hai (migration nightmare).
+
+Main PostgreSQL maan kar likh raha hoon (local server + cloud dono par same engine—sync mein type mismatch ka lafda hi nahi rahega). SQL Server chahiye to bolo, variant de dunga.
+
+---
+
+# STEP 1—FOUNDATION & SYNC INFRASTRUCTURE
+
+## 1.1 Database & Extensions
+
+```sql
+-- Har node (local + cloud) par same schema, same migration history.
+create database hospital_core
+  encoding 'UTF8'
+  lc_collate 'C'          -- deterministic sorting, node-to-node identical
+  locale_provider 'icu'
+  icu_locale 'en-IN';
+
+\c hospital_core
+
+create extension if not exists pgcrypto;   -- gen_random_uuid(), hmac
+create extension if not exists btree_gin;
+create extension if not exists pg_trgm;    -- patient name fuzzy search
+```
+
+## 1.2 Global Conventions (non-negotiable rules)
+
+| Rule | Decision | Kyun |
+|---|---|---|
+| Primary key | `uuid` **UUIDv7**, app-generated | Time-ordered → index locality; offline insert possible; no collision between nodes |
+| Never | `IDENTITY`/`SERIAL` on business tables | Sync conflict + sequence clash |
+| Money | `numeric(14,2)` | float kabhi nahi |
+| Timestamps | `timestamptz`, always UTC | Local display timezone se conversion UI par |
+| Business date | separate `date` column (e.g. `visit_date`) | "Aaj ka OPD" queries timezone-safe |
+| Deletes | soft delete only (`is_deleted`) | Tombstone sync ke liye zaroori |
+| Multi-tenant | `hospital_id` on **every** business table | Row-level isolation |
+| Concurrency | `row_version bigint` | Optimistic locking |
+| Sync order | `sync_seq bigint` (global sequence) | Exact watermark pulls |
+
+## 1.3 Tenant + Node tables
+
+```sql
+create table hospital (
+  id              uuid primary key,
+  code            text not null unique,           -- 'CITY-CARE-01'
+  name            text not null,
+  timezone        text not null default 'Asia/Kolkata',
+  currency        char(3) not null default 'INR',
+  address_line1   text,
+  city            text,
+  state           text,
+  pincode         text,
+  phone           text,
+  gstin           text,
+  is_active       boolean not null default true,
+  created_at_utc  timestamptz not null default now(),
+  updated_at_utc  timestamptz not null default now(),
+  row_version     bigint not null default 1,
+  sync_seq        bigint not null default 0,
+  origin_node_id  uuid not null
+);
+
+create table sync_node (
+  id               uuid primary key,
+  hospital_id      uuid not null references hospital(id),
+  node_type        text not null check (node_type in ('cloud','local')),
+  name             text not null,                  -- 'OPD-Block-A-LocalServer'
+  api_base_url     text,
+  api_key_hash     text not null,                  -- argon2/bcrypt hash of per-node secret
+  schema_version   int  not null default 1,
+  is_active        boolean not null default true,
+  registered_at_utc timestamptz not null default now(),
+  last_seen_at_utc  timestamptz,
+  unique (hospital_id, name)
+);
+
+create index on sync_node (hospital_id) where is_active;
+```
+
+> Cloud node ka ID config file mein fixed hota hai; har local server apna `sync_node` row cloud par register karta hai aur wahi ID local DB mein bhi store karta hai. Isi `node_id` se har write ka `origin_node_id` set hota hai.
+
+## 1.4 Sync Infrastructure Tables
+
+```sql
+-- Global monotonic sequence for change ordering
+create sequence sync_seq;
+
+-- ── Outbox: har local write ka durable push queue ──────────────────
+create table sync_outbox (
+  id              bigint generated always as identity primary key,
+  hospital_id     uuid not null references hospital(id),
+  entity          text not null,                 -- 'patient', 'opd_visit'
+  entity_id       uuid not null,
+  op              char(1) not null check (op in ('I','U','D')),
+  row_version     bigint not null,
+  payload         jsonb not null,                -- full row snapshot
+  origin_node_id  uuid not null,
+  status          text not null default 'pending'
+                  check (status in ('pending','processing','sent','dead')),
+  attempts        int not null default 0,
+  next_attempt_at timestamptz not null default now(),
+  last_error      text,
+  created_at_utc  timestamptz not null default now(),
+  sent_at_utc     timestamptz
+);
+
+create index idx_outbox_pending on sync_outbox (next_attempt_at, id)
+  where status in ('pending','processing');
+create index idx_outbox_entity on sync_outbox (entity, entity_id, row_version desc);
+
+-- ── Inbox: idempotency / dedupe of incoming changes ────────────────
+create table sync_inbox (
+  id               bigint generated always as identity primary key,
+  idempotency_key  text not null unique,
+  source_node_id   uuid not null,
+  entity           text not null,
+  entity_id        uuid not null,
+  row_version      bigint not null,
+  applied          boolean not null default true,
+  conflict_id      bigint,
+  received_at_utc  timestamptz not null default now()
+);
+
+-- ── Checkpoints: per-node per-entity watermark ─────────────────────
+create table sync_checkpoint (
+  node_id         uuid not null references sync_node(id),
+  entity          text not null,
+  direction       text not null check (direction in ('push','pull')),
+  watermark_seq   bigint not null default 0,
+  updated_at_utc  timestamptz not null default now(),
+  primary key (node_id, entity, direction)
+);
+
+-- ── Conflicts: never silently overwrite ────────────────────────────
+create table sync_conflict (
+  id                  bigint generated always as identity primary key,
+  hospital_id         uuid not null references hospital(id),
+  entity              text not null,
+  entity_id           uuid not null,
+  policy              text not null,             -- 'LOCAL_WINS','REMOTE_WINS','LWW','MANUAL'
+  local_row           jsonb not null,
+  remote_row          jsonb not null,
+  local_row_version   bigint not null,
+  remote_row_version  bigint not null,
+  detected_at_utc     timestamptz not null default now(),
+  resolved_at_utc     timestamptz,
+  resolved_by         uuid,
+  resolution          text check (resolution in ('local','remote','merged'))
+);
+
+create index idx_conflict_open on sync_conflict (hospital_id, detected_at_utc)
+  where resolved_at_utc is null;
+
+-- ── Batch log: observability ───────────────────────────────────────
+create table sync_batch (
+  id               uuid primary key,
+  node_id          uuid not null references sync_node(id),
+  direction        text not null check (direction in ('push','pull')),
+  started_at_utc   timestamptz not null default now(),
+  finished_at_utc  timestamptz,
+  rows_total       int not null default 0,
+  rows_applied     int not null default 0,
+  rows_failed      int not null default 0,
+  http_status      int,
+  error            text
+);
+create index idx_batch_recent on sync_batch (node_id, started_at_utc desc);
+```
+
+## 1.5 The Three Core Trigger Functions
+
+Ye sabse important hissa hai—**echo loop** aur **lost change** dono yahin rukte hain.
+
+```sql
+-- 1) Every write: bump version, stamp UTC, assign sync_seq
+create or replace function fn_touch_sync() returns trigger
+language plpgsql as $$
+begin
+  new.updated_at_utc := now();
+  new.row_version    := coalesce(old.row_version, 0) + 1;
+  new.sync_seq       := nextval('sync_seq');
+  if tg_op = 'INSERT' then
+    new.created_at_utc := coalesce(new.created_at_utc, now());
+  end if;
+  return new;
+end $$;
+
+-- 2) Enqueue outbox ONLY for locally-originated writes.
+--    Puller remote rows apply karte waqt: set_config('app.sync_apply','on',true)
+create or replace function fn_outbox_enqueue() returns trigger
+language plpgsql as $$
+declare
+  v_hospital uuid;
+  v_payload  jsonb;
+begin
+  if current_setting('app.sync_apply', true) = 'on' then
+    return null;                       -- cloud-origin change: don't re-push
+  end if;
+  if tg_op = 'DELETE' then return null; end if;   -- soft delete only
+
+  v_hospital := (to_jsonb(new) ->> 'hospital_id')::uuid;
+  v_payload  := to_jsonb(new);
+
+  -- Coalesce: agar same entity ka unsent entry hai, use replace karo
+  delete from sync_outbox
+   where entity = tg_table_name
+     and entity_id = (v_payload ->> 'id')::uuid
+     and status = 'pending';
+
+  insert into sync_outbox (hospital_id, entity, entity_id, op, row_version,
+                           payload, origin_node_id)
+  values (v_hospital,
+          tg_table_name,
+          (v_payload ->> 'id')::uuid,
+          case when new.is_deleted then 'D' else 'U' end,
+          new.row_version,
+          v_payload,
+          (v_payload ->> 'origin_node_id')::uuid);
+  return null;
+end $$;
+
+-- 3) Bind both to every business table (one line per table)
+--    select attach_sync('patient');
+create or replace function attach_sync(p_table text) returns void
+language plpgsql as $$
+begin
+  execute format(
+    'create trigger trg_touch_sync before insert or update on %I
+       for each row execute function fn_touch_sync()', p_table);
+  execute format(
+    'create trigger trg_outbox on %I after insert or update on %I
+       for each row execute function fn_outbox_enqueue()', p_table, p_table);
+end $$;
+```
+
+## 1.6 Audit log (append-only, hash-chained)
+
+```sql
+create table audit_log (
+  id              bigint generated always as identity,
+  occurred_at_utc timestamptz not null default now(),
+  hospital_id     uuid not null,
+  actor_user_id   uuid,
+  actor_node_id   uuid not null,
+  action          text not null,          -- CREATE/UPDATE/DELETE/LOGIN/PRINT/...
+  entity          text not null,
+  entity_id       uuid not null,
+  before_state    jsonb,
+  after_state     jsonb,
+  reason          text,
+  prev_hash       text,
+  row_hash        text not null
+) partition by range (occurred_at_utc);
+
+create table audit_log_2026 partition of audit_log
+  for values from ('2026-01-01') to ('2027-01-01');
+```
+
+## 1.7 Design Decisions—kyun yeh is tarah hai
+
+- **`sync_seq` global sequence**—`updated_at_utc` watermark ke liye unsafe hai (same millisecond collisions, clock skew). Sequence per-node strictly monotonic hai, watermark 100% exact.
+- **Full-row JSONB payload**—diff/patch logic ki zaroorat nahi; pull side blindly upsert karta hai. Reliable > compact.
+- **Outbox ko same transaction mein bharna**—"DB mein write ho gaya par sync queue mein nahi" ka gap architecturally khatam.
+- **`app.sync_apply` GUC**—pulled change dubaara outbox mein na jaaye; warna infinite ping-pong loop.
+- **Outbox coalescing**—ek patient record 20 baar edit hua to 20 push nahi, sirf latest snapshot jaata hai.
+
+---
+
+**Ye Step 1 complete.** Ab step-by-step ye modules aayenge—bataiye kaunsa pehle:
+
+2. **Master Data**—department, doctor, staff/user/role, drug master, tariff/service catalog, ward/bed, insurance/TPA
+3. **Patient & Registration**—patient, patient_identifier, address, next-of-kin, MRN generation offline
+4. **OPD**—encounter, vitals, consultation, diagnosis, prescription, follow-up
+5. **IPD**—admission, bed allocation (sync conflict hotspot!), nursing notes, discharge
+6. **Billing & Payments**—invoice, line items, receipts, refunds, daily cash
+7. **Pharmacy / Lab**—stock, batch, expiry, purchase, results
+8. **Sync Protocol Spec**—exact API payloads, upsert rules, conflict policy per entity
+
+Mera suggestion: **2 (Master Data)** pehle, phir **3 (Patient)**—kyunki billing/OPD inhi par depend karte hain. Bolo aage badhun?
